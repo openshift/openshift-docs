@@ -1,0 +1,138 @@
+// Module included in the following assemblies:
+//
+// * security/zero_trust_workload_identity_manager/zero-trust-manager-nested-spire.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="zero-trust-manager-nested-spire-reinitialize_{context}"]
+= Re-initializing the SPIRE server datastore
+
+[role="_abstract"]
+Re-initialize the {spiffe-full} Runtime Environment (SPIRE) server datastore when you need the nested server to abandon its current certificate authority (CA) immediately. SPIRE otherwise waits until the next CA rotation. {zero-trust-full} does not delete the datastore for you.
+
+.Prerequisites
+
+* You logged in to the nested cluster with the `cluster-admin` role.
+* You already set `spec.upstreamAuthority.spire` on the nested server.
+* You scheduled a maintenance window. Workloads can lose the ability to obtain new identities until the server and the local agents recover.
+* You backed up the SPIRE server datastore. When `spec.datastore` uses an external database, back up that database.
+
+[WARNING]
+====
+Deleting the persistent volume claim (PVC) removes the local SPIRE server datastore. Issuance can stop until the server and the local agents recover. The reset leaves certificates that you already issued valid. A peer that trusts the old CA can still accept an unexpired certificate. Schedule the reset in a maintenance window. Deleting the PVC does not reset an external SQL datastore. When `spec.datastore` uses an external database, reset that database in the same maintenance window.
+====
+
+.Procedure
+
+. Scale the controller to zero before you scale the SPIRE server.
++
+In managed mode, {zero-trust-full} sets the SPIRE server back to one replica after you scale it to zero. Scale the controller Deployment to zero by running the following command:
++
+[source,terminal]
+----
+$ oc scale deployment/zero-trust-workload-identity-manager-controller-manager \
+  -n zero-trust-workload-identity-manager --replicas=0
+----
+
+. Wait until the controller stops by running the following command:
++
+[source,terminal]
+----
+$ oc rollout status deployment/zero-trust-workload-identity-manager-controller-manager \
+  -n zero-trust-workload-identity-manager --timeout=180s
+----
+
+. Scale the SPIRE server to zero by running the following command:
++
+[source,terminal]
+----
+$ oc scale statefulset/spire-server -n zero-trust-workload-identity-manager --replicas=0
+----
+
+. Wait until the pod disappears by running the following command:
++
+[source,terminal]
+----
+$ oc wait pod/spire-server-0 -n zero-trust-workload-identity-manager --for=delete --timeout=180s
+----
+
+. Delete the SPIRE server data PVC by running the following command:
++
+[source,terminal]
+----
+$ oc delete pvc spire-data-spire-server-0 -n zero-trust-workload-identity-manager
+----
++
+The command removes the local datastore on `spire-data-spire-server-0`. It does not reset an external SQL datastore. When `spec.datastore` uses an external database, reset that database before you start the controller again.
+
+. Wait until the PVC disappears by running the following command:
++
+[source,terminal]
+----
+$ oc wait pvc/spire-data-spire-server-0 -n zero-trust-workload-identity-manager --for=delete --timeout=180s
+----
+
+. Scale the controller back to one replica by running the following command:
++
+[source,terminal]
+----
+$ oc scale deployment/zero-trust-workload-identity-manager-controller-manager \
+  -n zero-trust-workload-identity-manager --replicas=1
+----
++
+{zero-trust-full} then sets the SPIRE server to one replica.
+
+. Confirm that the controller is ready by running the following command:
++
+[source,terminal]
+----
+$ oc rollout status deployment/zero-trust-workload-identity-manager-controller-manager \
+  -n zero-trust-workload-identity-manager --timeout=300s
+----
+
+. Wait for the SPIRE server rollout by running the following command:
++
+[source,terminal]
+----
+$ oc rollout status statefulset/spire-server -n zero-trust-workload-identity-manager
+----
+
+. Restart the local SPIRE agents so that they load the updated trust bundle and re-attest to the nested server. Run the following command:
++
+[source,terminal]
+----
+$ oc rollout restart daemonset/spire-agent -n zero-trust-workload-identity-manager
+----
++
+Leave the `spire-agent-upstream` sidecar running.
+
+. Wait for the agent rollout by running the following command:
++
+[source,terminal]
+----
+$ oc rollout status daemonset/spire-agent -n zero-trust-workload-identity-manager --timeout=300s
+----
+
+.Verification
+
+. Confirm that the parent-signed CA is active by running the following command:
++
+[source,terminal]
+----
+$ oc logs pod/spire-server-0 -c spire-server -n zero-trust-workload-identity-manager | grep "X509 CA"
+----
++
+`X509 CA prepared` with `self_signed=false` can appear while an earlier CA is still active. Confirm `X509 CA activated` for the same `local_authority_id`.
+
+. Confirm that the local agents attested after the restart by running the following command:
++
+[source,terminal]
+----
+$ oc logs -n zero-trust-workload-identity-manager \
+  -l app.kubernetes.io/name=spire-agent \
+  -c spire-agent --prefix --timestamps --tail=-1 |
+  grep "Node attestation was successful"
+----
++
+The output shows a successful attestation from the local `spire-agent` DaemonSet.
+
+. Confirm that a workload certificate issued after the reset chains to the shared root. See "Configuring the nested SPIRE server".

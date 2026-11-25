@@ -1,0 +1,146 @@
+// Module included in the following assemblies:
+//
+// * security/zero_trust_workload_identity_manager/zero-trust-manager-nested-spire.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="zero-trust-manager-nested-spire-configure-downstream_{context}"]
+= Configuring the nested SPIRE server
+
+[role="_abstract"]
+You point the nested {spiffe-full} Runtime Environment (SPIRE) server at the parent gRPC endpoint to obtain an intermediate certificate authority (CA) from the parent. {zero-trust-full} adds the `spire-agent-upstream` sidecar so that the parent can attest the nested server.
+
+.Prerequisites
+
+* You are logged in to the nested cluster with the `cluster-admin` role.
+* You registered the nested cluster on the parent server under `spec.nodeAttestor.externalK8sPSAT.clusters`.
+* You confirmed that `ConfigurationValid` is `True` on the parent `SpireServer` custom resource (CR).
+* You created the `spire-trust-bundle` secret in the nested cluster Operator namespace with the `bundle.crt` key.
+* You recorded the parent gRPC hostname. For an Operator-managed route, use the `spire-server-grpc` host.
+* You set `spec.caValidity` on the nested server. SPIRE sizing guidance is at most one sixth of the parent CA lifetime, and at most 7 days. Changing `spec.caValidity` does not change the active CA certificate.
+
+.Procedure
+
+. Export the current `SpireServer` CR by running the following command:
++
+[source,terminal]
+----
+$ oc get spireserver cluster -o yaml > spireserver-nested.yaml
+----
+
+. Add `spec.upstreamAuthority.spire` under `spec`.
++
+If you set `certManager` or `vault`, remove the `certManager` or `vault` field. Keep the rest of the existing `spec`.
++
+[source,yaml]
+----
+apiVersion: operator.openshift.io/v1alpha1
+kind: SpireServer
+metadata:
+  name: cluster
+spec:
+  # ...
+  caValidity: "8h"
+  upstreamAuthority:
+    spire:
+      serverAddress: grpc.cluster-root.example.com
+      serverPort: 443
+      trustBundleSecret: spire-trust-bundle
+----
++
+where:
++
+`spec.upstreamAuthority.spire.serverAddress`:: Specifies the DNS hostname of the parent gRPC endpoint. Do not include a scheme, a port, or a path.
+`spec.upstreamAuthority.spire.serverPort`:: Specifies the parent gRPC port. The default is `443`. Set `serverPort` only when the endpoint is not on port `443`.
+`spec.upstreamAuthority.spire.trustBundleSecret`:: Specifies the secret name in the Operator namespace. The secret key is `bundle.crt`.
+`spec.caValidity`:: Specifies the requested CA lifetime for the nested server. The example is one sizing choice: 8 hours under a 64-hour parent CA. Changing this field does not change the active CA certificate.
+
+. Apply the updated CR by running the following command:
++
+[source,terminal]
+----
+$ oc apply -f spireserver-nested.yaml
+----
++
+{zero-trust-full} rolls the `spire-server` `StatefulSet`. The nested server pauses issuance until the pod is ready again. Certificates that the nested server already issued stay valid until they expire.
+
+.Verification
+
+. Confirm that the agent sidecar container is ready by running the following command:
++
+[source,terminal]
+----
+$ oc get pod spire-server-0 -n zero-trust-workload-identity-manager -o jsonpath='{range .status.containerStatuses[*]}{.name}{" "}{.ready}{"\n"}{end}'
+----
++
+The `spire-agent-upstream` container shows `true` when it is ready. A ready container does not prove that the parent server reached the nested API.
+
+. Confirm pod health by running the following command:
++
+[source,terminal]
+----
+$ oc get spireserver cluster -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+----
++
+`StatefulSetAvailable=True` means the `spire-server` pod is ready, including the `spire-agent-upstream` sidecar. It does not prove node attestation or that the nested server rotated to the parent-signed CA.
+
+. Confirm a new upstream agent attestation by running the following command:
++
+[source,terminal]
+----
+$ oc logs pod/spire-server-0 -c spire-agent-upstream -n zero-trust-workload-identity-manager | grep "Node attestation was successful"
+----
++
+The upstream agent data directory is empty on each new pod, so this line is a new attestation. The parent server completed that attestation by calling the nested API with the `kubeconfig` secret.
+
+. Check the CA report by running the following command:
++
+[source,terminal]
+----
+$ oc logs pod/spire-server-0 -c spire-server -n zero-trust-workload-identity-manager | grep "X509 CA"
+----
++
+`X509 CA prepared` with `self_signed=false` can appear while an earlier self-signed CA is still active. Confirm `X509 CA activated` for the same `local_authority_id`. 
+
+. After that CA is active, mint a workload certificate by running the following command:
++
+[source,terminal]
+----
+$ oc exec -n zero-trust-workload-identity-manager pod/spire-server-0 -c spire-server -- \
+  /opt/spire/bin/spire-server x509 mint \
+  -spiffeID spiffe://example.com/nested-spire-chain-check \
+  -write /tmp/nested-spire-chain-check
+----
++
+Replace `example.com` with your trust domain. The directory contains `svid.pem`, `bundle.pem`, and a private key.
+
+. Copy the certificates to your workstation by running the following commands:
++
+[source,terminal]
+----
+$ oc exec -n zero-trust-workload-identity-manager pod/spire-server-0 -c spire-server -- \
+  cat /tmp/nested-spire-chain-check/svid.pem > svid.pem
+$ oc exec -n zero-trust-workload-identity-manager pod/spire-server-0 -c spire-server -- \
+  cat /tmp/nested-spire-chain-check/bundle.pem > bundle.pem
+----
+
+. Delete the minted files from the pod, including the private key, by running the following command:
++
+[source,terminal]
+----
+$ oc exec -n zero-trust-workload-identity-manager pod/spire-server-0 -c spire-server -- \
+  rm -rf /tmp/nested-spire-chain-check
+----
+
+. Confirm that the new certificate chains to the shared root by running the following command:
++
+[source,terminal]
+----
+$ openssl verify -CAfile bundle.pem -untrusted svid.pem svid.pem
+----
++
+The command returns `svid.pem: OK`. Delete the local files by running the following command:
++
+[source,terminal]
+----
+$ rm -f svid.pem bundle.pem
+----
