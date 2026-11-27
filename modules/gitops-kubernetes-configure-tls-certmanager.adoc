@@ -1,0 +1,270 @@
+// Module included in the following assemblies:
+//
+// * installing_gitops/installing-gitops-on-kubernetes.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="gitops-kubernetes-configure-tls-certmanager_{context}"]
+= Configure TLS with cert-manager
+
+[role="_abstract"]
+Configure cert-manager to issue TLS certificates for {gitops-title} components on non-OpenShift Kubernetes platforms. On OpenShift, the OpenShift service CA issues TLS certificates for Argo CD components. Plain Kubernetes has no service CA, so you can use cert-manager instead to issue certificates for the Argo CD server, repo server, and Redis.
+
+.Prerequisites
+
+* You have installed the {gitops-title} Operator on a Kubernetes cluster.
+* You have created an Argo CD instance named `openshift-gitops` in the `openshift-gitops` namespace.
+* You have `kubectl` access with cluster administrator permissions.
+* You have installed cert-manager on the cluster. For more information, see the link:https://cert-manager.io/docs/installation/[cert-manager installation documentation].
+* You have created a CA-backed `ClusterIssuer` named `gitops-ca` that shows `READY True`. You can set it up in either of these ways:
+** Private CA created with cert-manager:
+*** A self-signed `ClusterIssuer` named `selfsigned-bootstrap`, used only to create the root CA.
+*** A root CA `Certificate` named `gitops-root-ca` in the `cert-manager` namespace with `isCA: true`. cert-manager stores it in the `gitops-root-ca` secret.
+*** A CA `ClusterIssuer` named `gitops-ca` that signs certificates with the `gitops-root-ca` secret.
+** Your own CA: a `ClusterIssuer` named `gitops-ca` that points to your CA. You can also use any existing issuer and change `issuerRef` in the Argo CD certificate manifests to match it.
+
+[NOTE]
+====
+The usage of self-signed certificates in this procedure is for demonstration purposes. In production environments, use a recognized certificate issuer such as Let's Encrypt or Entrust.
+====
+
+.Procedure
+
+. Create the Argo CD certificates by creating a file named `argocd-certs.yaml` with the following content:
++
+[source,yaml]
+----
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: argocd-server-tls
+  namespace: openshift-gitops
+spec:
+  secretName: argocd-server-tls
+  privateKey:
+    rotationPolicy: Always
+  dnsNames:
+  - openshift-gitops-server
+  - openshift-gitops-server.openshift-gitops.svc
+  - openshift-gitops-server.openshift-gitops.svc.cluster.local
+  - localhost
+  issuerRef:
+    name: gitops-ca
+    kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: argocd-repo-server-tls
+  namespace: openshift-gitops
+spec:
+  secretName: argocd-repo-server-tls
+  privateKey:
+    rotationPolicy: Always
+  secretTemplate:
+    annotations:
+      argocds.argoproj.io/name: openshift-gitops
+  dnsNames:
+  - openshift-gitops-repo-server
+  - openshift-gitops-repo-server.openshift-gitops.svc
+  - openshift-gitops-repo-server.openshift-gitops.svc.cluster.local
+  issuerRef:
+    name: gitops-ca
+    kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: argocd-operator-redis-tls
+  namespace: openshift-gitops
+spec:
+  secretName: argocd-operator-redis-tls
+  privateKey:
+    rotationPolicy: Always
+  secretTemplate:
+    annotations:
+      argocds.argoproj.io/name: openshift-gitops
+  dnsNames:
+  - openshift-gitops-redis
+  - openshift-gitops-redis.openshift-gitops.svc
+  - openshift-gitops-redis.openshift-gitops.svc.cluster.local
+  issuerRef:
+    name: gitops-ca
+    kind: ClusterIssuer
+----
++
+This creates three `Certificate` resources in the `openshift-gitops` namespace. cert-manager then creates one secret for each certificate, containing `tls.crt`, `tls.key`, and `ca.crt`.
++
+[IMPORTANT]
+====
+The Redis and repo server secrets must have the annotation `argocds.argoproj.io/name: openshift-gitops`. The YAML file sets this annotation through `spec.secretTemplate`.
+
+* Without this annotation on the Redis secret, the Operator ignores the secret and Redis stays in plain text.
+* Without this annotation on either secret, the Operator does not detect when cert-manager renews that secret.
+====
+
+. Apply the certificate configuration:
++
+[source,terminal]
+----
+$ kubectl apply -f argocd-certs.yaml
+----
+
+. Wait for the certificates to become ready:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops wait --for=condition=Ready certificate --all --timeout=60s
+----
+
+. Verify that the certificates and secrets exist:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops get certificate
+----
++
+All three certificates show `READY True`.
+
+. Verify that the secrets exist:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops get secret argocd-server-tls argocd-repo-server-tls argocd-operator-redis-tls
+----
++
+All three secrets exist with type `kubernetes.io/tls`.
+
+. Check the annotation on the Redis and repo server secrets:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops get secret argocd-operator-redis-tls argocd-repo-server-tls \
+  -o custom-columns='NAME:.metadata.name,ARGOCD:.metadata.annotations.argocds\.argoproj\.io/name'
+----
++
+Both rows show `openshift-gitops` in the `ARGOCD` column.
+
+. Enable TLS on the Argo CD instance by creating a file named `argocd-tls.yaml` with the following content:
++
+[source,yaml]
+----
+apiVersion: argoproj.io/v1beta1
+kind: ArgoCD
+metadata:
+  name: openshift-gitops
+  namespace: openshift-gitops
+spec:
+  server:
+    insecure: false
+  repo:
+    verifytls: true
+----
++
+where:
++
+`server.insecure`:: Set to `false` to configure the Argo CD server to serve HTTPS with the `argocd-server-tls` certificate.
+`repo.verifytls`:: Set to `true` to configure the Argo CD server and application controller to verify the repo server certificate with strict TLS.
++
+[NOTE]
+====
+Leave `repo.autotls` and `redis.autotls` unset. cert-manager provides the secrets.
+====
+
+. Apply the TLS configuration:
++
+[source,terminal]
+----
+$ kubectl apply -f argocd-tls.yaml
+----
++
+The Operator restarts the components. Redis listens on TLS only, clients connect with `--redis-use-tls`, and the server and controller add `--repo-server-strict-tls`.
+
+.Verification
+
+. Wait for all components to roll out:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops rollout status deploy,statefulset --timeout=180s
+----
+
+. Verify that the TLS checksums are set:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops get argocd openshift-gitops \
+  -o jsonpath='repo: {.status.repoTLSChecksum}{"\n"}redis: {.status.redisTLSChecksum}{"\n"}'
+----
++
+Both checksums are non-empty.
+
+. Optional: Verify the certificates being served by each component:
+
+.. Save the CA certificate locally:
++
+[source,terminal]
+----
+$ kubectl -n cert-manager get secret gitops-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+----
+
+.. Verify the Argo CD server certificate:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops port-forward svc/openshift-gitops-server 8443:443 >/dev/null &
+$ sleep 2
+$ openssl s_client -connect localhost:8443 -CAfile ca.crt \
+  -verify_hostname openshift-gitops-server.openshift-gitops.svc </dev/null 2>/dev/null \
+  | grep -E 'issuer=|Verify return code'
+$ kill $!
+----
++
+The output shows:
++
+----
+issuer=CN=gitops-root-ca
+Verify return code: 0 (ok)
+----
+
+.. Verify the repo server certificate:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops port-forward svc/openshift-gitops-repo-server 8081:8081 >/dev/null &
+$ sleep 2
+$ openssl s_client -connect localhost:8081 -CAfile ca.crt \
+  -verify_hostname openshift-gitops-repo-server.openshift-gitops.svc </dev/null 2>/dev/null \
+  | grep -E 'issuer=|Verify return code'
+$ kill $!
+----
++
+The output shows:
++
+----
+issuer=CN=gitops-root-ca
+Verify return code: 0 (ok)
+----
+
+.. Verify the Redis certificate:
++
+[source,terminal]
+----
+$ kubectl -n openshift-gitops port-forward svc/openshift-gitops-redis 6379:6379 >/dev/null &
+$ sleep 2
+$ openssl s_client -connect localhost:6379 -CAfile ca.crt \
+  -verify_hostname openshift-gitops-redis.openshift-gitops.svc </dev/null 2>/dev/null \
+  | grep -E 'issuer=|Verify return code'
+$ kill $!
+----
++
+The output shows:
++
+----
+issuer=CN=gitops-root-ca
+Verify return code: 0 (ok)
+----
++
+[NOTE]
+====
+If nothing prints, the port-forward was not ready yet or the local port is in use by an old port-forward. Run `pkill -f "port-forward svc/openshift-gitops"` and try again.
+====
