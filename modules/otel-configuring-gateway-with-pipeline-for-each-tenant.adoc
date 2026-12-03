@@ -1,0 +1,196 @@
+// Module included in the following assemblies:
+//
+// * observability/otel/otel-receiving-telemetry.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="otel-configuring-gateway-with-pipeline-for-each-tenant_{context}"]
+= Configuring a gateway with one pipeline for each tenant
+
+[role="_abstract"]
+You can configure a gateway Collector that authenticates each sender and checks whether the sender can write to the tenant that it names in the `x-tenant` request header. The gateway routes the telemetry data of each tenant to a separate pipeline, and each pipeline sends the data to the backend with a fixed tenant header.
+
+.Prerequisites
+
+* An active {oc-first} session by a cluster administrator with the `cluster-admin` role.
+* A namespace exists for each tenant. In this procedure, the tenant namespaces are `team-a` and `team-b`.
+
+.Procedure
+
+. Bind the `system:auth-delegator` cluster role to the service account of the gateway. This cluster role allows the gateway to verify tokens and to check the access of senders.
++
+The following example shows a `ClusterRoleBinding` object for a gateway that is named `gateway`:
++
+[source,yaml]
+----
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: <gateway_namespace>-gateway-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: gateway-collector
+  namespace: <gateway_namespace>
+----
+
+. Create a cluster role with the permission that the gateway asks about in the access check. Bind the cluster role to the service account of each sender in the namespace of its tenant.
++
+The following example shows a `ClusterRole` object and a `RoleBinding` object that allow one sender to write to the `team-a` tenant:
++
+[source,yaml]
+----
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: telemetry-traces-writer
+rules:
+- apiGroups: ["telemetry.opentelemetry.io"]
+  resources: ["traces"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: telemetry-traces-writer
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: telemetry-traces-writer
+subjects:
+- kind: ServiceAccount
+  name: <sender_service_account>
+  namespace: <sender_namespace>
+----
++
+The API group and the resource of the rule do not have to exist in the cluster, because RBAC only compares the names.
+
+. Create the `OpenTelemetryCollector` custom resource (CR) for the gateway.
++
+[source,yaml]
+----
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: gateway
+  namespace: <gateway_namespace>
+spec:
+  mode: deployment
+  volumes:
+    - name: serving-cert
+      secret:
+        secretName: gateway-collector-headless-tls
+  volumeMounts:
+    - name: serving-cert
+      mountPath: /certs
+      readOnly: true
+  config:
+    extensions:
+      k8s_auth:
+        authorization:
+          resource_attributes:
+            group: telemetry.opentelemetry.io
+            resource: traces
+            verb: create
+            namespace_from_header: x-tenant
+      headers_setter/team-a:
+        headers:
+          - action: upsert
+            key: X-Scope-OrgID
+            value: team-a
+      headers_setter/team-b:
+        headers:
+          - action: upsert
+            key: X-Scope-OrgID
+            value: team-b
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            tls:
+              cert_file: /certs/tls.crt
+              key_file: /certs/tls.key
+            auth:
+              authenticator: k8s_auth
+
+    processors:
+      resource/identity:
+        attributes:
+          - key: sender.subject
+            action: delete
+          - key: sender.namespace
+            action: delete
+          - key: sender.service_account
+            action: delete
+          - key: sender.subject
+            action: insert
+            from_context: auth.subject
+          - key: sender.namespace
+            action: insert
+            from_context: auth.k8s.namespace.name
+          - key: sender.service_account
+            action: insert
+            from_context: auth.k8s.serviceaccount.name
+
+    connectors:
+      routing:
+        default_pipelines: [traces/unmatched]
+        table:
+          - condition: otelcol.client.auth.attributes["authorized.namespace"] == "team-a"
+            pipelines: [traces/team-a]
+          - condition: otelcol.client.auth.attributes["authorized.namespace"] == "team-b"
+            pipelines: [traces/team-b]
+
+    exporters:
+      otlp_grpc/team-a:
+        endpoint: <backend_endpoint>
+        auth:
+          authenticator: headers_setter/team-a
+      otlp_grpc/team-b:
+        endpoint: <backend_endpoint>
+        auth:
+          authenticator: headers_setter/team-b
+      debug/unmatched: {}
+
+    service:
+      extensions: [k8s_auth, headers_setter/team-a, headers_setter/team-b]
+      pipelines:
+        traces/in:
+          receivers: [otlp]
+          processors: [resource/identity]
+          exporters: [routing]
+        traces/team-a:
+          receivers: [routing]
+          exporters: [otlp_grpc/team-a]
+        traces/team-b:
+          receivers: [routing]
+          exporters: [otlp_grpc/team-b]
+        traces/unmatched:
+          receivers: [routing]
+          exporters: [debug/unmatched]
+----
++
+where:
+
+`secretName`:: The secret with the serving certificate that the Operator requests for the headless service of the Collector. The name of the secret is `<collector_name>-collector-headless-tls`, and the secret has the `tls.crt` and `tls.key` keys.
+`namespace_from_header`:: The request header in which each sender names its tenant namespace. The extension rejects a request without this header or with more than one value for it.
+`headers_setter/team-a`:: The tenant header that the pipeline of the `team-a` tenant sends to the backend. A tenant header that the sender set does not reach the backend, because the exporter does not forward the headers of the incoming request.
+`tls`:: The serving certificate and key for the receiver. The certificate is valid only for the name of the headless service, which is `gateway-collector-headless.<gateway_namespace>.svc` in this example.
+`resource/identity`:: Deletes the `sender.*` attributes that a sender might have set, and then adds the verified values. The `sender.subject` attribute is set for every authenticated sender. The `sender.namespace` and `sender.service_account` attributes are set only for senders that use a service account token.
+`condition`:: Routes on the `authorized.namespace` attribute, which is the tenant namespace that the access check allowed.
+`default_pipelines`:: The pipeline for telemetry data that matches no route. A sender that RBAC allows for a tenant without a route is not rejected, and its data goes to this pipeline. Do not send this data to the backend of a tenant.
+`<backend_endpoint>`:: The endpoint of the backend. Configure the `tls` settings of each exporter as your backend requires.
+
+. Check that the access check is active by searching the log of the gateway for the start message of the extension:
++
+[source,terminal]
+----
+$ oc logs deployment/gateway-collector -n <gateway_namespace> | grep "k8s_auth started"
+----
++
+The output must contain `"mode": "authentication and access check"`. If the output contains `"mode": "authentication"`, the `authorization` field is missing from the configuration of the gateway, and the gateway does not check the tenant of the senders.
