@@ -1,0 +1,280 @@
+// Module included in the following assemblies:
+//
+// * observability/otel/otel-collector/otel-collector-extensions.adoc
+
+:_mod-docs-content-type: REFERENCE
+[id="otel-extensions-k8sauth-extension_{context}"]
+= Kubernetes Authenticator Extension
+
+[role="_abstract"]
+The Kubernetes Authenticator Extension authenticates incoming requests to receivers by verifying the bearer token of each request with the Kubernetes API server. You can use this extension on a Collector that works as a shared gateway. The gateway then accepts telemetry data only from senders that present a valid Kubernetes token, such as the service account token of a pod.
+
+:FeatureName: The Kubernetes Authenticator Extension
+include::snippets/technology-preview.adoc[]
+:!FeatureName:
+
+The extension acts as an authenticator for a receiver that supports the `auth` setting, such as the OTLP Receiver, and applies to all telemetry signals that the receiver accepts. For each incoming request, the extension does the following:
+
+* Reads the bearer token from the `Authorization` header of the request and verifies the token by using the Kubernetes `TokenReview` API. The extension rejects a request that has no bearer token or a token that the API server does not accept.
+* If you configure the `authorization` field, asks Kubernetes role-based access control (RBAC) by using the `SubjectAccessReview` API whether the sender can write to the destination of the request. The extension rejects a request that RBAC does not allow.
+* Makes the verified identity of the sender available to the processors and connectors of the pipeline.
+
+A sender must send its token in the `Authorization` header with the `Bearer` scheme. For example, a Collector that sends telemetry data to the gateway can use the BearerTokenAuth Extension with the `filename` field set to the path of a service account token. If the gateway sets the `audiences` field, the sender must use a projected service account token for one of these audiences. If the gateway omits the field, the sender can use the default token of its pod in the `/var/run/secrets/kubernetes.io/serviceaccount/token` file.
+
+The following `OpenTelemetryCollector` custom resource configures the Kubernetes Authenticator Extension on the OTLP Receiver and adds the verified user name of the sender to the telemetry data:
+
+[source,yaml]
+----
+# ...
+  config:
+    extensions:
+      k8s_auth:
+        audiences:
+          - <audience>
+        cache:
+          ttl: 30s
+          failure_ttl: 10s
+        limits:
+          reviews_per_second: 50
+          burst: 100
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            tls:
+              cert_file: <path_to_certificate>
+              key_file: <path_to_key>
+            auth:
+              authenticator: k8s_auth
+
+    processors:
+      resource/identity:
+        attributes:
+          - key: sender.subject
+            action: delete
+          - key: sender.subject
+            action: insert
+            from_context: auth.subject
+
+    exporters:
+      debug: {}
+
+    service:
+      extensions: [k8s_auth]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resource/identity]
+          exporters: [debug]
+# ...
+----
+where:
+
+`audiences`:: Optional. The audiences that a token must be valid for. The extension accepts a token only if the API server confirms at least one of these audiences for the token. If you set this field, senders must present a token for one of these audiences, for example a projected service account token. The extension then rejects a token for any other audience. This includes the default service account token of a pod, unless you list the audience of the API server. A token for a dedicated audience is not valid for the Kubernetes API. If you omit this field, the API server checks the token against its own audiences, and the extension accepts the default service account token of a pod.
+`cache.ttl`:: How long the extension reuses an accepted token or an allowed access check before it asks the API server again. This time is also how long a sender can continue to send data after its token or its access is revoked. The default is `30s`.
+`cache.failure_ttl`:: How long the extension reuses a rejected token or a denied access check. This time is also how long a sender can remain rejected after you grant it access. The default is `10s`.
+`limits.reviews_per_second`:: How many new `TokenReview` and `SubjectAccessReview` requests the extension starts per second, for all senders together. The `limits.burst` field allows more for a short time. If a request needs a new review after the limit is reached, the extension rejects the request immediately. The default is `50`.
+`limits.burst`:: The number of reviews that the extension can start at the same moment, for example after a restart of the Collector when the cache is empty. The default is `100`.
+`tls`:: The TLS settings of the receiver. Configure TLS on every receiver that uses the extension, because each request carries the token of the sender. Mount the certificate and the key into the Collector pod by using the `volumes` and `volumeMounts` fields of the custom resource.
+`auth.authenticator`:: The ID of the Kubernetes Authenticator Extension. Set this field on each protocol of the receiver that must authenticate senders.
+`from_context`:: The identity attribute to read, with the `auth.` prefix. In this example, the Resource Processor first deletes the `sender.subject` attribute that a sender might have set, and then inserts the verified value. Place this processor before the Batch Processor, because the identity of the sender is not available after batching.
+
+Without the `authorization` field, the extension accepts every sender that presents a token that the API server accepts. This includes every service account of the cluster and, on {ocp-product-title}, the OAuth access tokens of users.
+
+To limit the destinations that each sender can write to, add the `authorization` field. The following example takes the destination namespace from the `x-tenant` header of each request and asks RBAC whether the sender can create the `traces` resource of the `telemetry.opentelemetry.io` API group in that namespace:
+
+[source,yaml]
+----
+# ...
+  config:
+    extensions:
+      k8s_auth:
+        authorization:
+          resource_attributes:
+            group: telemetry.opentelemetry.io
+            resource: traces
+            verb: create
+            namespace_from_header: x-tenant
+# ...
+----
+where:
+
+`group`:: The API group of the access check. If you omit this field, the check uses the core API group.
+`resource`:: Required. The resource of the access check.
+`verb`:: Required. The verb of the access check.
+`namespace_from_header`:: The name of the request header from which the extension takes the namespace of the access check. The sender names the destination in this header, and RBAC decides whether the sender can write to it. To check the same namespace for every request instead, set the `namespace` field. You cannot set both fields. If you set neither field, the access check asks for the permission in all namespaces, which a sender can only get from a cluster role binding.
+
+To also check a resource name, set the `name_from_header` field or the `name` field in the same way. The API group and the resource do not have to exist in the cluster, because RBAC only compares the names in the access check with the rules of the roles.
+
+The extension only checks the destination that the sender names. It does not route the telemetry data. To route or label the data by the checked destination, use the `authorized.namespace` attribute in the pipeline. The same access check applies to all signals of the receiver.
+
+[IMPORTANT]
+====
+When you save an `OpenTelemetryCollector` custom resource, every key of the Collector configuration that has no value is removed. This has the following effects on the extension:
+
+* To use the extension with its default settings, specify `k8s_auth: {}`.
+* An `authorization` key with nothing under it is removed, for example if you comment out all lines under it. The Collector then runs without the access check.
+====
+
+Do not list the `authorization` header or a destination header in the `auth.request_params` field of a receiver. The extension must read the token and the destination from the headers of the request, not from the URL query.
+
+The service account of the Collector requires the permission to create `TokenReview` objects and, if you configure the `authorization` field, `SubjectAccessReview` objects. The `system:auth-delegator` cluster role, which is built into Kubernetes, grants both permissions. The Operator does not create this binding automatically. Bind the cluster role to the service account of the Collector:
+
+[source,yaml]
+----
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: <collector_name>-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: <collector_name>-collector
+  namespace: <collector_namespace>
+----
+where:
+
+`<collector_name>-collector`:: The service account that the Operator creates for the `OpenTelemetryCollector` custom resource with the `<collector_name>` name. If you set the `serviceAccount` field of the custom resource, specify that service account instead.
+
+If you configure the `authorization` field, each sender also requires the permission that the access check asks about. For the earlier example, the following objects allow one service account to send data for one destination namespace:
+
+[source,yaml]
+----
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: telemetry-traces-writer
+rules:
+- apiGroups: ["telemetry.opentelemetry.io"]
+  resources: ["traces"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: telemetry-traces-writer
+  namespace: <destination_namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: telemetry-traces-writer
+subjects:
+- kind: ServiceAccount
+  name: <sender_service_account>
+  namespace: <sender_namespace>
+----
+
+The extension provides the following attributes of the authenticated sender. In the Resource Processor, read an attribute by using the `from_context: auth.<attribute>` setting. In the Routing Connector, read an attribute by using the `otelcol.client.auth.attributes["<attribute>"]` path.
+
+.Identity attributes
+[options="header"]
+[cols="a,a,a"]
+|===
+|Attribute |Value |Available
+
+|`subject`
+|The user name of the sender, for example `system:serviceaccount:<namespace>:<service_account>`.
+|Always
+
+|`membership`
+|The list of the groups of the sender.
+|Always
+
+|`uid`
+|The UID of the sender.
+|When the API server returns it
+
+|`k8s.namespace.name`
+|The namespace of the service account.
+|Service account tokens
+
+|`k8s.serviceaccount.name`
+|The name of the service account.
+|Service account tokens
+
+|`k8s.pod.name`, `k8s.pod.uid`, `k8s.node.name`
+|The pod and the node that the token is bound to.
+|When the API server returns these details for the token
+
+|`authorized.namespace`, `authorized.name`
+|The destination that the access check allowed.
+|When the `authorization` field takes the value from a request header
+
+|===
+
+The extension rejects every request that it cannot verify. A rejected sender receives a short fixed message. The details are written only to the Collector log. Over gRPC, the status code depends on the reason:
+
+.Rejected requests over gRPC
+[options="header"]
+[cols="a,a,a"]
+|===
+|Reason |gRPC status code |Message
+
+|The request has no bearer token or more than one `Authorization` header, or the API server does not accept the token. For example, the token is not valid, is revoked, or was issued for another audience.
+|`Unauthenticated`
+|`authentication failed`
+
+|RBAC does not allow the sender to write to the destination.
+|`PermissionDenied`
+|`access denied`
+
+|The destination header is missing or empty.
+|`InvalidArgument`
+|`destination header is missing`
+
+|The destination header is repeated or its value has a comma.
+|`InvalidArgument`
+|`destination header is repeated`
+
+|The value of the destination header is longer than 253 bytes, is not valid UTF-8, or has a control character.
+|`InvalidArgument`
+|`destination header is not valid`
+
+|The extension cannot ask the API server. For example, the API server is unavailable, the service account of the Collector lacks the required permission, or the limit of the `limits.reviews_per_second` field is reached.
+|`Unavailable`
+|`authentication service unavailable`
+
+|===
+
+Over HTTP, the Collector answers every rejection with the `401 Unauthorized` status code and the same message as over gRPC. As a consequence, an HTTP sender cannot tell from the status code why its request was rejected. A Collector that sends data by using the OTLP HTTP Exporter does not retry a request that is answered with the `401` status code and drops the data. A Collector that sends data over gRPC retries a request that is answered with the `Unavailable` status code. Use gRPC if senders must retry while the API server is temporarily unavailable.
+
+The extension caches the answers of the API server in memory. The cache has the following effects:
+
+* The value of the `cache.ttl` field is the revocation window. After a token is revoked or after you remove the permission of a sender, the Collector can accept requests from that sender for about this time. For example, a token is revoked when its pod is deleted. A lower value shortens the window and increases the number of requests to the API server.
+* While the API server is unavailable, the extension continues to accept requests whose answers are still in the cache, and rejects every request that needs a new review.
+* One Collector replica can keep about as many answers current as the value of the `limits.reviews_per_second` field multiplied by the value of the `cache.ttl` field in seconds. With the default values, this is about 1500 senders, or about 750 senders that each name one destination with the access check, because each sender then needs two answers. The cache holds 10000 answers by default. To change this number, set the `cache.max_entries` field. If the extension rejects requests because the limit is reached, increase the value of the `limits.reviews_per_second` field, the `cache.ttl` field, or both. Increasing the value of the `cache.ttl` field also lengthens the revocation window.
+
+To verify that the extension is running and whether the access check is active, search the log of the Collector deployment for the start message of the extension:
+
+[source,terminal]
+----
+$ oc logs deployment/<collector_name>-collector -n <collector_namespace> | grep "k8s_auth started"
+----
+
+.Example output
+[source,terminal]
+----
+... info ... k8s_auth started {"resource": {...}, "otelcol.component.id": "k8s_auth", "otelcol.component.kind": "extension", "mode": "authentication and access check", "access_group": "telemetry.opentelemetry.io", "access_resource": "traces", "access_verb": "create", "access_namespace_from_header": "x-tenant", "cache_ttl": 30, "cache_failure_ttl": 10, ...}
+----
+
+The value of the `mode` field is `authentication` or `authentication and access check`.
+
+To find the rejected requests, search the log of the Collector deployment for the rejection messages of the extension:
+
+[source,terminal]
+----
+$ oc logs deployment/<collector_name>-collector -n <collector_namespace> | grep "Request rejected"
+----
+
+.Example output
+[source,terminal]
+----
+... warn ... Request rejected: denied {"resource": {...}, "otelcol.component.id": "k8s_auth", "otelcol.component.kind": "extension", "outcome": "denied", "reason": "access denied", "user": "system:serviceaccount:<sender_namespace>:<sender_service_account>", "client_address": "<ip_address>:<port>", "namespace": "<destination_namespace>"}
+----
+
+The log lines of the extension do not include the bearer token of the request. The Collector samples repeated log lines by default, so the log might not contain a line for every rejected request. To count all requests, use the `otelcol_extension_k8s_auth_requests` metric of the Collector, which has the `outcome` attribute with the `accepted`, `unauthenticated`, `denied`, `limited`, and `error` values.

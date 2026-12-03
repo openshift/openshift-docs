@@ -1,0 +1,139 @@
+// Module included in the following assemblies:
+//
+// * observability/otel/otel-receiving-telemetry.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="otel-forwarding-sender-token-to-backend_{context}"]
+= Forwarding the token of a sender to the backend
+
+[role="_abstract"]
+If a backend checks the access of each sender itself, you can configure the gateway Collector to forward the token of the sender to the backend. The gateway verifies the token first, and then sends the same `Authorization` header with the telemetry data.
+
+[IMPORTANT]
+====
+A forwarded token is a credential. Whoever holds the token can call the Kubernetes API with the permissions of its owner. The gateway in this procedure forwards every token that the Kubernetes API server accepts, including the OAuth access tokens of users. To accept only the senders that you allow, add an access check with the `authorization` field of the extension. Forward tokens only to a backend that you trust, configure TLS on every connection that carries the token, and grant the service accounts of the senders only the permissions that they require.
+====
+
+.Prerequisites
+
+* An active {oc-first} session by a cluster administrator with the `cluster-admin` role.
+* The backend accepts the Kubernetes token of a sender in the `Authorization` header.
+
+.Procedure
+
+. Bind the `system:auth-delegator` cluster role to the service account of the gateway. This cluster role allows the gateway to verify tokens.
++
+The following example shows a `ClusterRoleBinding` object for a gateway that is named `gateway`:
++
+[source,yaml]
+----
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: <gateway_namespace>-gateway-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: gateway-collector
+  namespace: <gateway_namespace>
+----
+
+. Create the `OpenTelemetryCollector` custom resource (CR) for the gateway.
++
+[source,yaml]
+----
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: gateway
+  namespace: <gateway_namespace>
+spec:
+  mode: deployment
+  volumes:
+    - name: serving-cert
+      secret:
+        secretName: gateway-collector-headless-tls
+    - name: backend-ca
+      configMap:
+        name: <backend_ca_config_map>
+  volumeMounts:
+    - name: serving-cert
+      mountPath: /certs
+      readOnly: true
+    - name: backend-ca
+      mountPath: /backend-ca
+      readOnly: true
+  config:
+    extensions:
+      k8s_auth: {}
+      headers_setter:
+        headers:
+          - action: upsert
+            key: Authorization
+            from_context: authorization
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            include_metadata: true
+            tls:
+              cert_file: /certs/tls.crt
+              key_file: /certs/tls.key
+            auth:
+              authenticator: k8s_auth
+          http:
+            endpoint: 0.0.0.0:4318
+            include_metadata: true
+            tls:
+              cert_file: /certs/tls.crt
+              key_file: /certs/tls.key
+            auth:
+              authenticator: k8s_auth
+
+    processors:
+      resource/identity:
+        attributes:
+          - key: sender.subject
+            action: delete
+          - key: sender.subject
+            action: insert
+            from_context: auth.subject
+
+    exporters:
+      otlp_grpc:
+        endpoint: <backend_endpoint>
+        tls:
+          ca_file: /backend-ca/ca.crt
+        auth:
+          authenticator: headers_setter
+        sending_queue:
+          enabled: false
+
+    service:
+      extensions: [k8s_auth, headers_setter]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resource/identity]
+          exporters: [otlp_grpc]
+----
++
+where:
+
+`k8s_auth`:: Verifies the token of each sender. In this example, the `audiences` field is not set, so senders can present the default service account token of their pod. If the backend accepts tokens for a dedicated audience, set that audience in the `audiences` field and let senders use a projected service account token for it. Such a token is not valid for the Kubernetes API, so it is safer to forward.
+`from_context`:: Sets the `Authorization` header for the backend from the `authorization` header of the incoming request.
+`include_metadata`:: Keeps the headers of the incoming request, so that the Headers Setter Extension can read the `authorization` header.
+`<backend_ca_config_map>`:: A config map with the `ca.crt` key that holds the certificate of the CA that signed the certificate of the backend. The connection to the backend must use TLS, because it carries the token.
+`sending_queue`:: Disables the sending queue of the exporter. Together with a pipeline that has no Batch Processor, this makes the pipeline synchronous: the gateway answers the sender only after the backend answered.
+
++
+--
+With a synchronous pipeline, the sender receives the answer of the backend. For example, if the backend denies the access of a sender, a sender that uses the OTLP HTTP protocol receives the `403` status code and the message of the backend. If the backend is temporarily unavailable, the exporter of the gateway retries the request while the sender waits, and the request of the sender might time out. If you enable the sending queue or add the Batch Processor, the gateway confirms the data to the sender before the backend answers, and the data that the backend rejects is dropped.
+
+The gateway forwards the token only in a pipeline that you configure in this way. In the other gateway configurations, the backend does not receive the token.
+--
