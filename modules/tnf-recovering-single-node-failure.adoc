@@ -1,0 +1,111 @@
+//Module included in the following assemblies:
+//
+// *installing/installing_two_node_cluster/installing_tnf/install-post-tnf.adoc
+//
+// *maps/ocp-jobs/recover-a-two-node-cluster-with-fencing.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="tnf-recovering-single-node-failure_{context}"]
+= Recovering from a single-node failure in a TNF cluster
+
+[role="_abstract"]
+When one control plane node fails while its peer keeps running, the surviving node holds corosync quorum and continues to serve the cluster in degraded mode. Use this procedure to diagnose the failure, repair fencing credentials if they are the cause, and, only when the failed node is verified to be permanently down, confirm the fencing so that the surviving node can recover etcd.
+
+[IMPORTANT]
+====
+Do not use this procedure if both control plane nodes lost power. See xref:../installing_tnf/install-post-tnf.adoc#tnf-recovery-scenarios-overview_install-post-tnf[TNF recovery scenarios] to identify your scenario.
+====
+
+.Prerequisites
+
+* You have administrative access to the control plane nodes.
+* You can connect to the nodes by using SSH.
+
+.Procedure
+
+. Diagnose the current cluster and resource states by running the following command on the surviving node:
++
+[source,terminal]
+----
+$ sudo pcs status --full
+----
++
+The output shows the failed node as `Offline` and the surviving node as `Online`. Use the output to identify issues with fencing or etcd startup.
+
+. Review Pacemaker activity and etcd resource startup by running the following commands:
++
+[source,terminal]
+----
+$ sudo journalctl -u pacemaker
+----
++
+[source,terminal]
+----
+$ sudo journalctl -u pacemaker | grep podman-etcd
+----
++
+In the output, look for the following:
+
+* Fencing results for the failed node, reported by `stonith-ng` and `fence_redfish` entries. A successful fence reports that the node was powered off. Authentication errors or connection timeouts that point at the BMC indicate a fencing problem; repair the credentials as described in the next step.
+* Decisions made by the `podman-etcd` resource agent, such as `peer is active standalone: joining as learner`, and revision comparison messages, for example `revision '<N>' is newer than peer revision '<N>'`. If both nodes claim the more recent etcd data and the agent has no revision data to decide safely, it stops instead of guessing: the journal reports `force_new_cluster claimed by both nodes (...) and no data to decide safely: withdrawing our claim`, and the start fails with `force_new_cluster held by multiple nodes (...) with no revision data to resolve safely; inspect both nodes' etcd data, then clear the stale claim: crm_attribute --delete --lifetime reboot --node <node> --name force_new_cluster`. After you have inspected the etcd data on both nodes and identified the stale claim, clear it with the reported `crm_attribute --delete` command on the node that holds the stale claim.
+* Start and stop failures for the `kubelet` resource, if the failure is not related to etcd.
+
+. If fencing is failing with authentication errors, the BMC credentials are wrong or outdated. Repair them as described in xref:../installing_tnf/install-post-tnf.adoc#tnf-updating-fencing-credentials-manually_install-post-tnf[Manually updating fencing credentials] or xref:../installing_tnf/install-post-tnf.adoc#updating-fencing-credentials-script_install-post-tnf[Updating fencing credentials by using the script]. If the cluster recovers after the credentials are repaired, no further action is required.
+
+. If fencing is required but cannot function, and you have verified that the failed node is permanently inaccessible, confirm that the failed node is fenced.
++
+[IMPORTANT]
+====
+Before you confirm fencing, the failed node must meet all of the following conditions:
+
+* The node is powered off and cannot be restarted. Verify this at the BMC, not by attempting to reach the node over the network.
+* The node cannot access any shared storage or cluster resources.
+* The node is completely isolated from the cluster network.
+
+If the failed node is accessible or can access shared resources, do not confirm fencing. Confirming fencing for a node that is still active can cause data corruption and cluster failure.
+====
++
+Run the following command:
++
+[source,terminal]
+----
+$ sudo pcs stonith confirm <failed_node_name> --yes
+----
++
+Replace `<failed_node_name>` with the name of the failed control plane node. The `--yes` option skips the interactive confirmation prompt that `pcs stonith confirm` otherwise displays.
++
+// Backport note (4.x branches): pcs 0.11, shipped with {product-title} 4.x,
+// does not support `--yes`; keep `--force` when cherry-picking this module to
+// 4.x branches. `--yes` was added in pcs 0.12, which also deprecated `--force`.
+
+// SME-VERIFY (P. Fontanilla, OCPEDGE-2455) — resolved 2026-12-04:
+// The supported etcd data restore path on a TNF cluster is the
+// cluster-backup.sh snapshot plus cluster-restore.sh sequence from the
+// "Restoring cluster state" procedure in the Disaster recovery
+// documentation. On TNF, cluster-etcd-operator renders Pacemaker-aware
+// variants of these scripts: disable-etcd.sh stops the etcd Pacemaker
+// resource, and cluster-restore.sh clears stale CIB attributes on both
+// nodes, moves the podman-etcd configuration files aside before restoring,
+// and re-enables the resource afterwards; no manual Pacemaker step is
+// needed. Verified end to end on a two-node TNF cluster
+// (5.1.0-0.nightly-2026-12-04-084408): the peer node rejoined as a learner
+// and was promoted to a voting member after catching up. On TNF, the etcd
+// operator rollout completes only after applying the forceRedeploymentReason
+// patch described in the cluster-restore.sh completion message. See the PR
+// discussion for the verification transcript.
+
+. If etcd does not start on the surviving node although fencing is operational, reset the etcd resource state and instruct Pacemaker to attempt to start it again by running the following command:
++
+[source,terminal]
+----
+$ sudo pcs resource cleanup etcd
+----
++
+Wait up to 10 minutes for etcd to start, checking the status periodically with `sudo pcs resource status etcd`. The wait window matches the default Pacemaker etcd start timeout of 600 seconds (`ETCD_OP_START_TIMEOUT`); do not run `pcs resource cleanup etcd` before the window elapses, because it can interrupt a legitimate start retry.
++
+If etcd still does not start, see xref:../installing_tnf/operating-a-degraded-tnf.adoc#resolving-etcd-not-recovering-on-the-surviving-node_operating-a-degraded-tnf[Resolving etcd not recovering on the surviving node].
+
+.Next steps
+
+* If the failed node can be repaired and restarted, allow it to rejoin the cluster, and verify that etcd resynchronizes and is promoted back to a voting member.
+* If the failed node cannot be recovered, replace it as described in xref:../installing_tnf/install-post-tnf.adoc#installation-replacing-control-plane-nodes_install-post-tnf[Replacing control plane nodes in a two-node {product-title} cluster with fencing].
