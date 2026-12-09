@@ -1,0 +1,394 @@
+// Module included in the following assemblies:
+//
+// * virt/post_installation_configuration/virt-kubevirt-redfish.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="proc_virt-troubleshooting-kubevirt-redfish_{context}"]
+= Troubleshooting KubeVirt Redfish
+
+[role="_abstract"]
+Diagnose and resolve common issues with KubeVirt Redfish by checking logs, verifying permissions, and validating configuration.
+
+== Common issues and solutions
+
+=== KubeVirt Redfish pod fails to start
+
+*Symptoms:* The KubeVirt Redfish pod is in `CrashLoopBackOff` or `Error` state.
+
+*Diagnosis:*
+
+. Check pod status:
++
+[source,terminal]
+----
+$ oc get pods -n kubevirt-redfish
+----
+
+. View pod logs:
++
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish
+----
+
+*Common causes and solutions:*
+
+* *Invalid configuration:* Check the ConfigMap for syntax errors or invalid parameter values.
++
+[source,terminal]
+----
+$ oc get configmap -n kubevirt-redfish kubevirt-redfish-config -o yaml
+----
+
+* *Missing RBAC permissions:* Verify that the ServiceAccount has required permissions to access VMs.
++
+[source,terminal]
+----
+$ oc describe clusterrole kubevirt-redfish-role
+$ oc get clusterrolebinding kubevirt-redfish-binding
+----
+
+* *Image pull errors:* Check image registry credentials and network connectivity.
+
+=== Authentication failures
+
+*Symptoms:* Redfish API requests return `401 Unauthorized` errors.
+
+*Diagnosis and solutions:*
+
+. Verify user credentials in the authentication configuration:
++
+[source,terminal]
+----
+$ oc get configmap -n kubevirt-redfish kubevirt-redfish-config -o jsonpath='{.data.authentication}'
+----
+
+. Check that the username and password match the configuration.
+
+. For bcrypt-hashed passwords, ensure the hash was generated correctly:
++
+[source,terminal]
+----
+$ htpasswd -bnBC 10 "" mypassword | tr -d ':\n'
+----
+
+. Verify the user has access to the requested chassis:
++
+The `chassis` array in the user configuration must include the chassis containing the target VM.
+
+. Check KubeVirt Redfish logs for authentication errors:
++
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish | grep -i auth
+----
+
+=== Cannot access VMs through Redfish API
+
+*Symptoms:* Redfish API returns `404 Not Found` or empty system lists.
+
+*Diagnosis and solutions:*
+
+. Verify VMs exist in the configured namespace:
++
+[source,terminal]
+----
+$ oc get vms -n <namespace>
+----
+
+. Check that the chassis configuration points to the correct namespace:
++
+[source,terminal]
+----
+$ oc get configmap -n kubevirt-redfish kubevirt-redfish-config -o jsonpath='{.data.chassis}'
+----
+
+. Verify ServiceAccount permissions:
++
+[source,terminal]
+----
+$ oc auth can-i list virtualmachines.kubevirt.io \
+  --as=system:serviceaccount:kubevirt-redfish:kubevirt-redfish \
+  -n <namespace>
+----
++
+The output should be `yes`. If `no`, update the ClusterRole or RoleBinding.
+
+. Check the system ID convention matches your request format:
++
+** `enhanced` convention: Use `<namespace>.<vm-name>` (example: `prod-vms.webserver`)
+** `legacy` convention: Use `<vm-name>` only (example: `webserver`)
+
+. Query the Redfish systems list to verify VM visibility:
++
+[source,terminal]
+----
+$ curl -k -u admin:password https://<route-hostname>/redfish/v1/Systems
+----
+
+=== ISO attachment failures
+
+*Symptoms:* Virtual media insertion fails or ISOs do not attach to VMs.
+
+*Diagnosis and solutions:*
+
+. Verify the StorageClass supports `ReadWriteMany` access mode:
++
+[source,terminal]
+----
+$ oc get storageclass <storage-class> -o jsonpath='{.volumeBindingMode}'
+----
+
+. Check DataVolume creation status:
++
+[source,terminal]
+----
+$ oc get datavolumes -n <namespace>
+----
+
+. For HTTPS ISO sources with self-signed certificates, ensure `allow_insecure_tls` is enabled:
++
+[source,yaml]
+----
+datavolume:
+  allow_insecure_tls: true
+----
+
+. Verify CDI (Containerized Data Importer) is running:
++
+[source,terminal]
+----
+$ oc get pods -n openshift-cnv -l app=containerized-data-importer
+----
+
+. Check CDI upload pod logs for download errors:
++
+[source,terminal]
+----
+$ oc logs -n <namespace> -l app=containerized-data-importer
+----
+
+. Increase the ISO download timeout for large images:
++
+[source,yaml]
+----
+datavolume:
+  iso_download_timeout: "1h"
+----
+
+=== Power operations fail
+
+*Symptoms:* Redfish power actions (On, ForceOff, GracefulShutdown) do not change VM power state.
+
+*Diagnosis and solutions:*
+
+. Check VM current state:
++
+[source,terminal]
+----
+$ oc get vm <vm-name> -n <namespace> -o jsonpath='{.spec.running}'
+----
+
+. Verify the ServiceAccount has permissions for VM subresources:
++
+[source,terminal]
+----
+$ oc auth can-i create virtualmachines/start.kubevirt.io \
+  --as=system:serviceaccount:kubevirt-redfish:kubevirt-redfish \
+  -n <namespace>
+----
+
+. Check for VM placement issues preventing startup:
++
+[source,terminal]
+----
+$ oc describe vmi <vm-name> -n <namespace>
+----
+
+. Review KubeVirt Redfish logs for power operation errors:
++
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish | grep -i power
+----
+
+=== Boot override not working
+
+*Symptoms:* Setting boot device (CD, HDD, PXE) through Redfish API has no effect.
+
+*Diagnosis and solutions:*
+
+. Verify KubeVirt has the RebootPolicy API enabled (required for `Once` boot override):
++
+[source,terminal]
+----
+$ oc get hco -n openshift-cnv kubevirt-hyperconverged \
+  -o jsonpath='{.spec.featureGates}' | grep RebootPolicy
+----
++
+The RebootPolicy feature gate is in Technology Preview in {VirtProductName} 4.22 (KubeVirt 1.8).
+
+. Check VM boot configuration:
++
+[source,terminal]
+----
+$ oc get vm <vm-name> -n <namespace> -o jsonpath='{.spec.template.spec.domain.bootloader}'
+----
+
+. Verify boot override was set correctly:
++
+[source,terminal]
+----
+$ curl -k -u admin:password https://<route-hostname>/redfish/v1/Systems/<system-id> \
+  | jq '.Boot'
+----
+
+. For `Once` boot override, ensure the VM restarts after setting the boot device:
++
+The boot override applies on the next boot, not immediately.
+
+== Viewing logs
+
+=== KubeVirt Redfish application logs
+
+View detailed logs from the KubeVirt Redfish service:
+
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish --tail=100 -f
+----
+
+=== Filter logs by severity
+
+View only error and warning messages:
+
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish | grep -E 'ERROR|WARN'
+----
+
+=== KubeVirt controller logs
+
+Check KubeVirt controller logs for VM operation issues:
+
+[source,terminal]
+----
+$ oc logs -n openshift-cnv -l kubevirt.io=virt-controller --tail=100
+----
+
+== Enabling debug logging
+
+Increase logging verbosity for detailed troubleshooting:
+
+.Procedure
+
+. Edit the KubeVirt Redfish deployment:
++
+[source,terminal]
+----
+$ oc edit deployment -n kubevirt-redfish kubevirt-redfish
+----
+
+. Add or modify the `LOG_LEVEL` environment variable:
++
+[source,yaml]
+----
+spec:
+  template:
+    spec:
+      containers:
+      - name: kubevirt-redfish
+        env:
+        - name: LOG_LEVEL
+          value: "debug"
+----
+
+. Save the changes. The deployment automatically restarts with debug logging enabled.
+
+. View debug logs:
++
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish -f
+----
+
+[WARNING]
+====
+Debug logging generates significantly more log data.
+Revert to `info` level after troubleshooting to reduce log volume.
+====
+
+== Verifying Redfish API connectivity
+
+Test basic API connectivity and responses:
+
+. Get the Route hostname:
++
+[source,terminal]
+----
+$ oc get route -n kubevirt-redfish kubevirt-redfish -o jsonpath='{.spec.host}'
+----
+
+. Test the service root endpoint:
++
+[source,terminal]
+----
+$ curl -k -u admin:password https://<route-hostname>/redfish/v1/
+----
++
+Expected response includes `"@odata.type": "#ServiceRoot.v1_0_0.ServiceRoot"`.
+
+. List available systems:
++
+[source,terminal]
+----
+$ curl -k -u admin:password https://<route-hostname>/redfish/v1/Systems
+----
+
+. Get details for a specific VM:
++
+[source,terminal]
+----
+$ curl -k -u admin:password https://<route-hostname>/redfish/v1/Systems/<system-id>
+----
+
+== Collecting support data
+
+When opening a support case, collect the following information:
+
+. KubeVirt Redfish pod logs:
++
+[source,terminal]
+----
+$ oc logs -n kubevirt-redfish deployment/kubevirt-redfish > kubevirt-redfish.log
+----
+
+. KubeVirt Redfish configuration:
++
+[source,terminal]
+----
+$ oc get configmap -n kubevirt-redfish kubevirt-redfish-config -o yaml > config.yaml
+----
+
+. Pod and deployment details:
++
+[source,terminal]
+----
+$ oc describe deployment -n kubevirt-redfish kubevirt-redfish > deployment.txt
+$ oc get pods -n kubevirt-redfish -o wide > pods.txt
+----
+
+. RBAC configuration:
++
+[source,terminal]
+----
+$ oc describe clusterrole kubevirt-redfish-role > clusterrole.txt
+$ oc describe clusterrolebinding kubevirt-redfish-binding > clusterrolebinding.txt
+----
+
+. VM status (if troubleshooting specific VM access):
++
+[source,terminal]
+----
+$ oc get vm <vm-name> -n <namespace> -o yaml > vm.yaml
+----
