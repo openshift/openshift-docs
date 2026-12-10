@@ -1,0 +1,132 @@
+// Module included in the following assemblies:
+//
+// * security/cert_manager_operator/cert-manager-http01proxy.adoc
+
+:_mod-docs-content-type: PROCEDURE
+[id="cert-manager-http01proxy-install_{context}"]
+= Install the HTTP01Proxy operand
+
+[role="_abstract"]
+You can install the `HTTP01Proxy` operand so that ACME HTTP-01 challenge requests to the API VIP are forwarded to the Ingress VIP. The operand is not installed by default.
+
+:FeatureName: Enable ACME HTTP-01 challenges for the API endpoint by using the HTTP01Proxy operand
+include::snippets/technology-preview.adoc[leveloffset=+1]
+
+.Prerequisites
+
+* You have access to the cluster with `cluster-admin` privileges.
+* You have installed the {cert-manager-operator}.
+* The cluster platform type is `BareMetal`.
+* The `infrastructure/cluster` status lists at least one API server internal VIP and one Ingress VIP that share an IP family and are not the same address.
+* You understand that applying or removing the `HTTP01Proxy` `MachineConfig` object causes the MCO to drain and reboot each control plane node by default. Plan a maintenance window. For more information, see "Control plane node disruption when using HTTP01Proxy".
+
+.Procedure
+
+. Check whether the Operator subscription already sets environment variables:
++
+[source,terminal]
+----
+$ oc -n cert-manager-operator get subscription <subscription_name> -o jsonpath='{.spec.config.env}{"\n"}'
+----
++
+Replace `<subscription_name>` with the name of your cert-manager Operator subscription.
++
+[NOTE]
+====
+A JSON merge patch on `spec.config.env` replaces the entire list. If you already set variables such as `TRUSTED_CA_CONFIGMAP_NAME` or cluster-wide proxy settings, preserve those entries when you enable the feature gate.
+====
+
+. Enable the `HTTP01Proxy` feature gate on the Operator subscription by completing one of the following actions:
+
+** If `spec.config.env` is empty, run the following command:
++
+[source,terminal]
+----
+$ oc -n cert-manager-operator patch subscription <subscription_name> --type='merge' \
+  -p '{"spec":{"config":{"env":[{"name":"UNSUPPORTED_ADDON_FEATURES","value":"HTTP01Proxy=true"}]}}}'
+----
++
+** If other environment variables are set but `UNSUPPORTED_ADDON_FEATURES` is not set, append the variable:
++
+[source,terminal]
+----
+$ oc -n cert-manager-operator patch subscription <subscription_name> --type='json' \
+  -p '[{"op":"add","path":"/spec/config/env/-","value":{"name":"UNSUPPORTED_ADDON_FEATURES","value":"HTTP01Proxy=true"}}]'
+----
++
+** If `UNSUPPORTED_ADDON_FEATURES` is already set, edit the subscription and add `HTTP01Proxy=true` to the comma-separated value, for example, `ApproverPolicyManager=true,HTTP01Proxy=true`.
+
+. Wait for the Operator deployment to roll out with the updated environment:
++
+[source,terminal]
+----
+$ oc -n cert-manager-operator rollout status deployment/cert-manager-operator-controller-manager
+----
+
+. Create a YAML file, such as `http01proxy.yaml`, that defines the `HTTP01Proxy` object:
++
+[source,yaml]
+----
+apiVersion: operator.openshift.io/v1alpha1
+kind: HTTP01Proxy
+metadata:
+  name: cluster
+spec: {}
+----
++
+[NOTE]
+====
+* Because you can create only one `HTTP01Proxy` instance per cluster, set the `metadata.name` field to `cluster`.
+* The `spec` field is empty. The presence of the CR enables the operand; there are no additional configuration fields.
+====
+
+. Create the `HTTP01Proxy` CR:
++
+[source,terminal]
+----
+$ oc create -f http01proxy.yaml
+----
+
+.Verification
+
+. Verify that the `HTTP01Proxy` CR is ready:
++
+[source,terminal]
+----
+$ oc get http01proxy cluster
+----
++
+In a successful deployment on bare metal, the `Ready` condition has status set to `True` confirming that the Operator has created the `MachineConfig`. `Ready=True` does not confirm that the rules are active. The rules become active only after the `MachineConfigPool` rollout to the control plane nodes completes. On a non-bare-metal platform, `Degraded` is set to `True` and the message indicates that the platform is not supported.
+
+. Verify that the Operator created the `MachineConfig` object:
++
+[source,terminal]
+----
+$ oc get machineconfig 98-nftables-crtmgr-http01-dnat
+----
+
+. Watch the control plane `MachineConfigPool` object until the configuration is applied. By default, this process includes a rolling reboot of each control plane node:
++
+[source,terminal]
+----
+$ oc get mcp master -w
+----
++
+Wait until `UPDATED=True`, `UPDATING=False`, and `DEGRADED=False`.
+
+. Optional: On a control plane node, confirm that the `systemd` unit is active and that the `nftables` table exists:
++
+[source,terminal]
+----
+$ oc debug node/<control_plane_node_name> -- chroot /host systemctl is-active crtmgr-http01-dnat.service
+----
++
+[source,terminal]
+----
+$ oc debug node/<control_plane_node_name> -- chroot /host nft list table inet crtmgr_http01_dnat
+----
+
+.Next steps
+
+* Configure an ACME `Issuer` or `ClusterIssuer` that uses the HTTP-01 solver, and a `Certificate` for the API hostname, if you have not already done so.
+* Consider setting `installPlanApproval: Manual` on the cert-manager Operator subscription while `HTTP01Proxy` is in use, so that Operator upgrades that change the rendered `MachineConfig` object do not start an unplanned control plane reboot. For more information, see "Control plane node disruption when using HTTP01Proxy".
