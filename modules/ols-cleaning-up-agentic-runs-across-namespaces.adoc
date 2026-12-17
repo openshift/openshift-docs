@@ -1,61 +1,135 @@
 // Module included in the following assemblies:
 // * configure/ols-autonomous-agentic-troubleshooting.adoc
 //
-// STUB — SME-verified (Haoyu Sun, PR #124756): commands, RBAC permissions, namespace syntax, and phase
-// filtering are confirmed. There is no CVE that mandates periodic cleanup, so this is framed as routine
-// resource management rather than a CVE workaround.
+// STUB — content mirrors the authoritative upstream guidance:
+//   https://github.com/openshift/lightspeed-agentic-operator/blob/main/docs/agenticrun-namespace-upgrade.md
 // OPEN: Confirm placement — whether this belongs in this troubleshooting assembly or elsewhere — before wiring in and publishing.
 
 :_mod-docs-content-type: PROCEDURE
 [id="ols-cleaning-up-agentic-runs-across-namespaces_{context}"]
-= Cleaning up AgenticRun objects in other namespaces
+= Cleaning up legacy AgenticRun objects after upgrade
 
 [role="_abstract"]
-`AgenticRun` objects can accumulate in namespaces across your cluster. As part of routine resource management, periodically remove `AgenticRun` objects that are no longer needed from all namespaces. Deleting an `AgenticRun` object also removes the result objects owned by that run.
+Starting with {ols-official} 2.0.3, the autonomous agentic Operator reconciles `AgenticRun` objects only in its install namespace, which is usually `openshift-lightspeed`. Clusters upgraded from an earlier version might still contain `AgenticRun` objects in other namespaces that an earlier version partially or fully reconciled before the upgrade. The Operator no longer reconciles these out-of-namespace runs, so it does not continue their workflow, update their status, remove their finalizers, or clean up run-labeled resources. Inspect and manually remove these legacy objects and their associated resources.
 
 .Prerequisites
 
-* You have cluster administrator access, or you have `get`, `list`, and `delete` permissions on the `agenticruns.agentic.openshift.io` resource in the target namespaces.
-* You have installed the `oc` CLI. The `oc-agentic` plugin is optional; this procedure includes equivalent `oc` commands for environments where the plugin is not installed.
+* You have cluster administrator access to the {ocp-product-title} cluster.
+* You have installed the OpenShift CLI (`oc`).
 
 .Procedure
 
-. List `AgenticRun` objects in all namespaces to identify the runs to remove:
+. Identify the Operator install namespace. In most installations, this namespace is `openshift-lightspeed`. If the Operator was installed into a different namespace, use that namespace instead.
 +
 [source,terminal]
 ----
-$ oc agentic run list -A
+$ INSTALL_NAMESPACE=openshift-lightspeed
 ----
-+
-If the `oc-agentic` plugin is not installed, run the following equivalent command:
-+
-[source,terminal]
-----
-$ oc get agenticrun -A
-----
-+
-Use the phase of each run to decide which runs to remove. Target runs in a terminal phase, such as `Completed`, `Failed`, `Denied`, or `EmergencyStopped`. The valid phase values are `Pending`, `Analyzing`, `Executing`, `Verifying`, `Completed`, `Failed`, `Denied`, `Escalated`, and `EmergencyStopped`.
 
-. Delete an `AgenticRun` object that is no longer needed:
+. List `AgenticRun` objects in all namespaces, and then identify runs whose namespace is not the install namespace:
 +
 [source,terminal]
 ----
-$ oc agentic run delete <run_id> -n <namespace>
+$ oc get agenticruns.agentic.openshift.io -A
+----
+
+. For each legacy out-of-namespace run, record its namespace, name, and UID:
++
+[source,terminal]
+----
+$ RUN_NAMESPACE=<run_namespace>
+$ RUN_NAME=<run_name>
+$ RUN_UID="$(oc get agenticrun "$RUN_NAME" -n "$RUN_NAMESPACE" -o jsonpath='{.metadata.uid}')"
 ----
 +
 --
-<run_id>:: The identifier of the `AgenticRun` object to delete.
-<namespace>:: The namespace that contains the `AgenticRun` object.
+<run_namespace>:: The namespace that contains the legacy `AgenticRun` object.
+<run_name>:: The name of the legacy `AgenticRun` object.
 --
 
-. Verify that the `AgenticRun` objects were removed:
+. Inspect the resources that are labeled for that run UID. The Operator labels run-owned resources with `agentic.openshift.io/run=<run_uid>`:
 +
 [source,terminal]
 ----
-$ oc agentic run list -A
+$ oc get pods,configmaps,secrets,serviceaccounts,roles,rolebindings -A -l agentic.openshift.io/run="$RUN_UID"
 ----
++
+[source,terminal]
+----
+$ oc get clusterroles,clusterrolebindings -l agentic.openshift.io/run="$RUN_UID"
+----
++
+[source,terminal]
+----
+$ oc get analysisresults,executionresults,verificationresults,escalationresults -A -l agentic.openshift.io/run="$RUN_UID" --ignore-not-found
+----
++
+[source,terminal]
+----
+$ oc get agenticrunapproval "$RUN_NAME" -n "$RUN_NAMESPACE" --ignore-not-found -o yaml
+----
++
+[IMPORTANT]
+====
+Review the output before you delete anything. Do not delete resources that are not labeled with the legacy run UID. `AgenticRunApproval` objects use the same namespace and name as their run; confirm that the owner reference of the approval points to the legacy run UID before you delete it.
+====
 
+. Delete the run-scoped resources that belong to the legacy run:
++
+[source,terminal]
+----
+$ oc delete pods,configmaps,secrets,serviceaccounts,roles,rolebindings -A -l agentic.openshift.io/run="$RUN_UID" --ignore-not-found
+----
++
+[source,terminal]
+----
+$ oc delete clusterroles,clusterrolebindings -l agentic.openshift.io/run="$RUN_UID" --ignore-not-found
+----
++
+[source,terminal]
+----
+$ oc delete analysisresults,executionresults,verificationresults,escalationresults -A -l agentic.openshift.io/run="$RUN_UID" --ignore-not-found
+----
++
+[source,terminal]
+----
+$ oc delete agenticrunapproval "$RUN_NAME" -n "$RUN_NAMESPACE" --ignore-not-found
+----
++
 [NOTE]
 ====
-Deleting an `AgenticRun` object also removes the `AnalysisResult`, `EscalationResult`, `ExecutionResult`, and `VerificationResult` objects owned by that run.
+Some workflows create access in target namespaces or on a spoke cluster. For a spoke cluster, repeat the inspection and deletion steps against that cluster by using its own credentials. Delete only resources that are clearly associated with the legacy run UID.
+====
+
+. Remove any Operator finalizers from the legacy `AgenticRun` object. First, check whether the run still has Operator-added finalizers:
++
+[source,terminal]
+----
+$ oc get agenticrun "$RUN_NAME" -n "$RUN_NAMESPACE" -o jsonpath='{.metadata.finalizers}'
+----
++
+The Operator-added finalizers are `agentic.openshift.io/execution-rbac-cleanup` and `agentic.openshift.io/templog-cleanup`. If these finalizers are the only finalizers on the run, clear the finalizer list:
++
+[source,terminal]
+----
+$ oc patch agenticrun "$RUN_NAME" -n "$RUN_NAMESPACE" --type=merge -p '{"metadata":{"finalizers":[]}}'
+----
++
+[WARNING]
+====
+If other, non-Operator finalizers are present, do not remove them unless the owning component confirms that they are stale.
+====
+
+. Delete the legacy run:
++
+[source,terminal]
+----
+$ oc delete agenticrun "$RUN_NAME" -n "$RUN_NAMESPACE" --ignore-not-found
+----
+
+. Optional: If the run is still needed, recreate it in the Operator install namespace. Create any required Secrets in the install namespace, and then create a new `AgenticRun` object there.
++
+[NOTE]
+====
+Do not reuse the old object. Create a new `AgenticRun` object that does not include stale `status`, `finalizers`, `ownerReferences`, or `resourceVersion` fields.
 ====
